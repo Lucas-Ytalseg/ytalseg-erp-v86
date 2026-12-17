@@ -54,3 +54,16 @@ def test_manual_exige_campos(client):
 def test_upload_recusa_nao_pdf(client):
     r = client.post("/das/upload", files=[("files", ("x.txt", b"oi", "text/plain"))]).json()
     assert r["erros"] and not r["itens"]
+
+
+def test_dashboard_recebidos_sem_nota(client):
+    """V19: lançamento recebido SEM nota entra em recebidosSemNota; o que bate com uma nota
+    (mesmo cliente e valor) fica de fora pra não contar duas vezes."""
+    from conftest import inserir_nota_direto
+    base = {"referencia": "", "descricao": "", "status": "recebido", "mesReferencia": 11, "anoReferencia": 2026}
+    client.post("/financeiro", json={**base, "cliente": "Cliente So Relatorio", "valor": 3900.0, "dataRecebimento": "2026-12-10"})
+    client.post("/financeiro", json={**base, "cliente": "Cliente Com Nota", "valor": 5000.0, "dataRecebimento": "2026-12-10"})
+    inserir_nota_direto(client.main, cliente="Cliente Com Nota", valor=5000.0, mes_referencia=11, ano_referencia=2026,
+                        data_recebimento="2026-12-10")
+    rec = client.get("/dashboard/financeiro-notas").json()["recebidosSemNota"]
+    assert [r["cliente"] for r in rec] == ["Cliente So Relatorio"]

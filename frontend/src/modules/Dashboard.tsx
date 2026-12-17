@@ -33,6 +33,32 @@ type SemNotaItem = {
 
 type StatusNota = "recebida" | "aberta" | "vencida";
 
+// V19: lançamento do Financeiro recebido sem nota fiscal no app (ex.: cobrado só com relatório)
+type RecebidoSemNota = {
+  id: string;
+  cliente: string;
+  valor: number;
+  dataRecebimento: string;
+  vencimento: string;
+  mesReferencia: number | null;
+  anoReferencia: number | null;
+};
+
+// V19: guia DAS (aba Guias DAS)
+type GuiaDas = {
+  id: string;
+  competenciaMes: number | null;
+  competenciaAno: number | null;
+  vencimento: string;
+  valor: number;
+  valorPago: number | null;
+  status: "em_aberto" | "pago";
+  dataPagamento: string;
+};
+
+const CORAL = "#D85A30";
+const AZUL_CLARO = "#B5D4F4";
+
 const NOMES_MESES = ["", "Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho", "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"];
 
 const STATUS_NOTA_LABEL: Record<StatusNota, string> = {
@@ -61,6 +87,14 @@ function brl(v: number) {
 function hojeISO() {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+// V19: algumas datas antigas foram gravadas como dd/mm/aaaa — normaliza pra aaaa-mm-dd
+function isoData(d?: string) {
+  const t = (d || "").trim();
+  const br = t.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+  if (br) return `${br[3]}-${br[2]}-${br[1]}`;
+  return /^\d{4}-\d{2}-\d{2}/.test(t) ? t.slice(0, 10) : "";
 }
 
 function curta(iso?: string) {
@@ -96,14 +130,25 @@ function Cartao({
   );
 }
 
+function Variacao({ v }: { v: number }) {
+  const sobe = v >= 0;
+  return (
+    <span className={sobe ? "fdash-var-up" : "fdash-var-down"}>
+      {sobe ? "▲" : "▼"} {Math.abs(v).toFixed(0)}% vs mesmo período do ano anterior
+    </span>
+  );
+}
+
 export default function Dashboard() {
   const agora = new Date();
   const [notas, setNotas] = useState<NotaDashboard[]>([]);
   const [semNotaEmitida, setSemNotaEmitida] = useState<SemNotaItem[]>([]);
+  const [recebidosSemNota, setRecebidosSemNota] = useState<RecebidoSemNota[]>([]);
+  const [guiasDas, setGuiasDas] = useState<GuiaDas[]>([]);
   const [erro, setErro] = useState("");
   const [carregando, setCarregando] = useState(false);
 
-  const [mesSelecionado, setMesSelecionado] = useState(agora.getMonth() + 1);
+  const [mesSelecionado, setMesSelecionado] = useState(0);
   const [anoSelecionado, setAnoSelecionado] = useState(agora.getFullYear());
   const [anoResumo, setAnoResumo] = useState(agora.getFullYear());
   const [clienteExpandido, setClienteExpandido] = useState("");
@@ -119,6 +164,12 @@ export default function Dashboard() {
       if (dataDash.status === "ok") {
         setNotas(dataDash.notas || []);
         setSemNotaEmitida(dataDash.semNotaEmitida || []);
+        setRecebidosSemNota(dataDash.recebidosSemNota || []);
+      }
+      const resDas = await fetch(`${API_BASE}/das`);
+      if (resDas.ok) {
+        const dataDas = await resDas.json();
+        setGuiasDas(dataDas.guias || []);
       }
     } catch {
       setErro("Não consegui carregar dados do backend SQLite. Confira se o backend está rodando.");
@@ -243,6 +294,135 @@ export default function Dashboard() {
       .sort((a, b) => (b.mesReferencia || 0) - (a.mesReferencia || 0));
   }, [notas, clienteExpandido, anoResumo]);
 
+  // ===== V19: caixa (recebido pela data em que o dinheiro entrou), DAS e líquido =====
+  // Entradas de caixa = notas com data de recebimento + lançamentos do Financeiro recebidos
+  // sem nota no app. Sem data de recebimento, usa o vencimento; sem vencimento, o dia 1 da
+  // competência. DAS conta no mês em que foi pago (data de pagamento; sem ela, o vencimento).
+  const entradasCaixa = useMemo(() => {
+    const lista: { data: string; valor: number }[] = [];
+    notas.forEach((n) => {
+      const data = isoData(n.dataRecebimento) || (n.dataRecebimento ? isoData(n.vencimento) : "");
+      if (data) lista.push({ data, valor: Number(n.valor || 0) });
+    });
+    recebidosSemNota.forEach((f) => {
+      const comp = f.anoReferencia && f.mesReferencia ? `${f.anoReferencia}-${String(f.mesReferencia).padStart(2, "0")}-01` : "";
+      const data = isoData(f.dataRecebimento) || isoData(f.vencimento) || comp;
+      if (data) lista.push({ data, valor: Number(f.valor || 0) });
+    });
+    return lista;
+  }, [notas, recebidosSemNota]);
+
+  const saidasDas = useMemo(
+    () =>
+      guiasDas
+        .filter((g) => g.status === "pago")
+        .map((g) => ({
+          data: isoData(g.dataPagamento) || isoData(g.vencimento),
+          valor: g.valorPago != null && g.valorPago > 0 ? Number(g.valorPago) : Number(g.valor || 0),
+        }))
+        .filter((x) => x.data),
+    [guiasDas]
+  );
+
+  function somaNoPeriodo(lista: { data: string; valor: number }[], ano: number, mes: number) {
+    return lista
+      .filter((x) => Number(x.data.slice(0, 4)) === ano && (mes === 0 || Number(x.data.slice(5, 7)) === mes))
+      .reduce((a, x) => a + x.valor, 0);
+  }
+
+  function faturadoNoPeriodo(ano: number, mes: number) {
+    return notas
+      .filter((n) => Number(n.anoReferencia) === ano && (mes === 0 || Number(n.mesReferencia) === mes))
+      .reduce((a, x) => a + Number(x.valor || 0), 0);
+  }
+
+  const caixa = useMemo(() => {
+    const ano = anoSelecionado;
+    const mes = mesSelecionado;
+    // comparação com o mesmo período do ano anterior (ano inteiro: até o mês atual se for o ano corrente)
+    const limiteMes = mes === 0 && ano === agora.getFullYear() ? agora.getMonth() + 1 : 12;
+    const somaAte = (lista: { data: string; valor: number }[], a: number) =>
+      lista.filter((x) => Number(x.data.slice(0, 4)) === a && Number(x.data.slice(5, 7)) <= limiteMes).reduce((t, x) => t + x.valor, 0);
+    const faturado = faturadoNoPeriodo(ano, mes);
+    const recebido = somaNoPeriodo(entradasCaixa, ano, mes);
+    const das = somaNoPeriodo(saidasDas, ano, mes);
+    let faturadoAnt = 0;
+    let recebidoAnt = 0;
+    if (mes === 0) {
+      faturadoAnt = notas
+        .filter((n) => Number(n.anoReferencia) === ano - 1 && Number(n.mesReferencia) <= limiteMes)
+        .reduce((a, x) => a + Number(x.valor || 0), 0);
+      recebidoAnt = somaAte(entradasCaixa, ano - 1);
+    } else {
+      faturadoAnt = faturadoNoPeriodo(ano - 1, mes);
+      recebidoAnt = somaNoPeriodo(entradasCaixa, ano - 1, mes);
+    }
+    const mesIncompleto = mes !== 0 && (ano > agora.getFullYear() || (ano === agora.getFullYear() && mes >= agora.getMonth() + 1));
+    // ano inteiro: só compara se o ano anterior tem notas lançadas em pelo menos 10 meses
+    const mesesAntComNota = new Set(notas.filter((n) => Number(n.anoReferencia) === ano - 1).map((n) => Number(n.mesReferencia))).size;
+    const comparavel = mes === 0 ? mesesAntComNota >= 10 : !mesIncompleto;
+    const variacao = (atual: number, ant: number) => (ant > 0 && comparavel ? ((atual - ant) / ant) * 100 : null);
+    return {
+      faturado,
+      recebido,
+      das,
+      liquido: recebido - das,
+      pctDas: faturado > 0 ? (das / faturado) * 100 : 0,
+      varFaturado: variacao(faturado, faturadoAnt),
+      varRecebido: variacao(recebido, recebidoAnt),
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [notas, entradasCaixa, saidasDas, anoSelecionado, mesSelecionado]);
+
+  const mesAMes = useMemo(() => {
+    const linhas = [];
+    for (let m = 1; m <= 12; m++) {
+      const faturado = faturadoNoPeriodo(anoSelecionado, m);
+      const recebido = somaNoPeriodo(entradasCaixa, anoSelecionado, m);
+      const das = somaNoPeriodo(saidasDas, anoSelecionado, m);
+      linhas.push({ mes: m, faturado, recebido, das, liquido: recebido - das });
+    }
+    return linhas;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [notas, entradasCaixa, saidasDas, anoSelecionado]);
+
+  const totaisAno = useMemo(
+    () =>
+      mesAMes.reduce(
+        (t, l) => ({ faturado: t.faturado + l.faturado, recebido: t.recebido + l.recebido, das: t.das + l.das, liquido: t.liquido + l.liquido }),
+        { faturado: 0, recebido: 0, das: 0, liquido: 0 }
+      ),
+    [mesAMes]
+  );
+
+  const anoAAno = useMemo(() => {
+    const anos = new Set<number>();
+    notas.forEach((n) => n.anoReferencia && anos.add(Number(n.anoReferencia)));
+    entradasCaixa.forEach((x) => anos.add(Number(x.data.slice(0, 4))));
+    saidasDas.forEach((x) => anos.add(Number(x.data.slice(0, 4))));
+    return Array.from(anos)
+      .filter((a) => a > 2000)
+      .sort((a, b) => b - a)
+      .map((a) => {
+        const faturado = faturadoNoPeriodo(a, 0);
+        const recebido = somaNoPeriodo(entradasCaixa, a, 0);
+        const das = somaNoPeriodo(saidasDas, a, 0);
+        const mesesComNota = new Set(notas.filter((n) => Number(n.anoReferencia) === a).map((n) => Number(n.mesReferencia))).size;
+        return { ano: a, faturado, recebido, das, liquido: recebido - das, pctDas: faturado > 0 ? (das / faturado) * 100 : 0, temNotas: faturado > 0 || recebido > 0, anoCompleto: mesesComNota >= 10 };
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [notas, entradasCaixa, saidasDas]);
+
+  const proximoDas = useMemo(
+    () =>
+      guiasDas
+        .filter((g) => g.status !== "pago" && g.vencimento)
+        .sort((a, b) => a.vencimento.localeCompare(b.vencimento))[0] || null,
+    [guiasDas]
+  );
+
+  const maiorMesAMes = Math.max(1, ...mesAMes.flatMap((m) => [m.faturado, m.recebido]));
+
   const maiorValorGrafico = Math.max(1, ...evolucao12Meses.flatMap((m) => [m.gerado, m.recebido]));
 
   const chartAltura = 190;
@@ -269,7 +449,26 @@ export default function Dashboard() {
         .fdash-secao h2 { margin:0; font-size:19px; font-weight:1000; color:#111827; }
         .fdash-secao-head { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; }
 
-        .fdash-atencao { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+        .fdash-atencao { display:grid; grid-template-columns:1fr 1fr 1fr; gap:14px; }
+        .fdash-painel.coral { border-color:#F5C4B3; background:#FFF8F5; }
+        .fdash-kpis { display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:14px; }
+        .fdash-kpi { background:white; border:1px solid #e5e7eb; border-radius:22px; padding:18px 20px; box-shadow:0 10px 24px rgba(0,0,0,.06); position:relative; overflow:hidden; }
+        .fdash-kpi::before { content:""; position:absolute; left:0; top:0; bottom:0; width:5px; background:#B5D4F4; }
+        .fdash-kpi.fdash-kpi-ok::before { background:${VERDE}; }
+        .fdash-kpi.fdash-kpi-das::before { background:#D85A30; }
+        .fdash-kpi.fdash-kpi-liq::before { background:#111827; }
+        .fdash-kpi span { display:block; color:#6b7280; font-size:12px; font-weight:1000; text-transform:uppercase; letter-spacing:.3px; }
+        .fdash-kpi strong { display:block; margin-top:8px; font-size:28px; font-weight:1000; color:#111827; }
+        .fdash-kpi.fdash-kpi-ok strong { color:${VERDE}; }
+        .fdash-kpi.fdash-kpi-das strong { color:#D85A30; }
+        .fdash-kpi p { margin:6px 0 0; color:#6b7280; font-size:12px; font-weight:800; }
+        .fdash-var-up { color:${VERDE}; } .fdash-var-down { color:${VERMELHO}; }
+        .fdash-cards-mini .fdash-card { padding:14px 16px; }
+        .fdash-cards-mini .fdash-card strong { font-size:20px; }
+        .fdash-tabela-num td:not(:first-child), .fdash-tabela-num th:not(:first-child) { text-align:right; white-space:nowrap; }
+        .fdash-tabela-num tfoot td { font-weight:1000; border-top:2px solid #e5e7eb; padding:12px 10px; }
+        .fdash-tabela tr.fdash-vazio td { color:#9ca3af; }
+        .fdash-tabela tr.fdash-selecionado td { background:#f0fdf4; }
         .fdash-painel { background:#fff; border:1px solid #e5e7eb; border-radius:22px; padding:18px; box-shadow:0 10px 24px rgba(0,0,0,.05); }
         .fdash-painel.vermelho { border-color:#fecaca; background:#fff5f5; }
         .fdash-painel.amarelo { border-color:#fde68a; background:#fffbeb; }
@@ -319,14 +518,16 @@ export default function Dashboard() {
         .fdash-sub-linha td { background:#f9fafb; padding:14px; }
 
         @media(max-width: 1100px) { .fdash-cards { grid-template-columns: 1fr 1fr; } }
+        @media(max-width: 1100px) { .fdash-kpis { grid-template-columns: 1fr 1fr; } }
         @media(max-width: 900px) { .fdash-atencao { grid-template-columns:1fr; } }
+        @media(max-width: 650px) { .fdash-kpis { grid-template-columns:1fr; } }
         @media(max-width: 650px) { .fdash-cards { grid-template-columns:1fr; } }
       `}</style>
 
       <div className="fdash-head">
         <div>
           <h1>Dashboard Financeiro</h1>
-          <p>Indicadores calculados a partir das notas fiscais emitidas.</p>
+          <p>Faturado, recebido, DAS e líquido — por mês e por ano.</p>
         </div>
         <div className="fdash-head-actions">
           <button className="fdash-btn" onClick={carregarTudo}>{carregando ? "Atualizando..." : "Atualizar"}</button>
@@ -335,6 +536,56 @@ export default function Dashboard() {
       </div>
 
       {erro && <div className="fdash-erro">{erro}</div>}
+
+      <div className="fdash-secao">
+        <div className="fdash-secao-head">
+          <h2>{todosOsMeses ? `Resultado de ${anoSelecionado}` : `Resultado de ${NOMES_MESES[mesSelecionado]}/${anoSelecionado}`}</h2>
+          <div className="fdash-head-actions">
+            <select className="fdash-select" value={mesSelecionado} onChange={(e) => setMesSelecionado(Number(e.target.value))}>
+              <option value={0}>Ano inteiro</option>
+              {NOMES_MESES.slice(1).map((nome, i) => <option key={nome} value={i + 1}>{nome}</option>)}
+            </select>
+            <select className="fdash-select" value={anoSelecionado} onChange={(e) => setAnoSelecionado(Number(e.target.value))}>
+              {anoAAno.map((a) => a.ano).concat(anoAAno.some((a) => a.ano === anoSelecionado) ? [] : [anoSelecionado]).sort((a, b) => b - a).map((a) => <option key={a} value={a}>{a}</option>)}
+            </select>
+          </div>
+        </div>
+        <div className="fdash-kpis">
+          <div className="fdash-kpi">
+            <span>Faturado</span>
+            <strong>{brl(caixa.faturado)}</strong>
+            <p>{caixa.varFaturado == null ? "notas do período (competência)" : <Variacao v={caixa.varFaturado} />}</p>
+          </div>
+          <div className="fdash-kpi fdash-kpi-ok">
+            <span>Recebido (caixa)</span>
+            <strong>{brl(caixa.recebido)}</strong>
+            <p>{caixa.varRecebido == null ? "pela data em que o dinheiro entrou" : <Variacao v={caixa.varRecebido} />}</p>
+          </div>
+          <div className="fdash-kpi fdash-kpi-das">
+            <span>DAS pago</span>
+            <strong>{brl(caixa.das)}</strong>
+            <p>{caixa.faturado > 0 ? `${caixa.pctDas.toFixed(1).replace(".", ",")}% do faturado` : "guias pagas no período"}</p>
+          </div>
+          <div className="fdash-kpi fdash-kpi-liq">
+            <span>Líquido</span>
+            <strong>{brl(caixa.liquido)}</strong>
+            <p>recebido − DAS</p>
+          </div>
+        </div>
+        <div className="fdash-cards fdash-cards-mini">
+          <Cartao titulo={todosOsMeses ? "Em aberto no ano" : "Em aberto no mês"} valor={brl(numerosDoMes.emAberto)} tipo={numerosDoMes.emAberto > 0 ? "alerta" : "ok"} />
+          <Cartao titulo={todosOsMeses ? "Vencido no ano" : "Vencido no mês"} valor={brl(numerosDoMes.vencido)} tipo={numerosDoMes.vencido > 0 ? "perigo" : "ok"} />
+          {!todosOsMeses && (
+            <Cartao titulo="Em aberto de meses anteriores" valor={brl(numerosDoMes.acumuladoAnterior)} tipo={numerosDoMes.acumuladoAnterior > 0 ? "perigo" : "ok"} />
+          )}
+          <Cartao
+            titulo="Sem nota emitida"
+            valor={brl(totalSemNotaEmitida)}
+            detalhe={`${semNotaEmitida.length} lançamento(s) sem nota`}
+            tipo={semNotaEmitida.length > 0 ? "alerta" : "ok"}
+          />
+        </div>
+      </div>
 
       <div className="fdash-secao">
         <h2>Atenção</h2>
@@ -384,6 +635,134 @@ export default function Dashboard() {
               </>
             )}
           </div>
+
+          <div className="fdash-painel coral">
+            <div className="fdash-painel-titulo">
+              <strong>🏛️ Próximo DAS</strong>
+              <span>{proximoDas ? brl(proximoDas.valor) : ""}</span>
+            </div>
+            {proximoDas ? (
+              <div className="fdash-lista-item">
+                <span className="nome">Competência {String(proximoDas.competenciaMes).padStart(2, "0")}/{proximoDas.competenciaAno}</span>
+                <span className="tag" style={{ color: proximoDas.vencimento < hoje ? VERMELHO : CORAL }}>
+                  {proximoDas.vencimento < hoje ? "vencido em " : "vence em "}{curta(proximoDas.vencimento)}
+                </span>
+              </div>
+            ) : (
+              <div className="fdash-ok-msg">Nenhuma guia em aberto 🎉</div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <div className="fdash-secao">
+        <h2>Mês a mês — {anoSelecionado}</h2>
+        <div className="fdash-painel">
+          <div className="fdash-grafico-legenda">
+            <span className="fdash-legenda-item"><span className="fdash-legenda-cor" style={{ background: AZUL_CLARO }} /> Faturado</span>
+            <span className="fdash-legenda-item"><span className="fdash-legenda-cor" style={{ background: VERDE }} /> Recebido</span>
+            <span className="fdash-legenda-item"><span className="fdash-legenda-cor" style={{ background: CORAL, height: 3 }} /> DAS</span>
+          </div>
+          <div className="fdash-grafico-wrap">
+            <svg viewBox="0 0 720 230" width="100%" style={{ minWidth: 560 }}>
+              {[0.25, 0.5, 0.75, 1].map((f) => (
+                <line key={f} x1={0} x2={720} y1={190 - f * 180} y2={190 - f * 180} stroke="#f1f5f9" strokeWidth={1} />
+              ))}
+              {mesAMes.map((m, i) => {
+                const x = i * 60 + 8;
+                const hF = (m.faturado / maiorMesAMes) * 180;
+                const hR = (m.recebido / maiorMesAMes) * 180;
+                return (
+                  <g key={m.mes}>
+                    <title>{`${NOMES_MESES[m.mes]}: faturado ${brl(m.faturado)} · recebido ${brl(m.recebido)} · DAS ${brl(m.das)}`}</title>
+                    <rect x={x} y={190 - hF} width={21} height={hF} fill={AZUL_CLARO} rx={4} />
+                    <rect x={x + 23} y={190 - hR} width={21} height={hR} fill={VERDE} rx={4} />
+                    <text x={x + 22} y={210} fontSize="11" fontWeight={800} fill="#6b7280" textAnchor="middle">{NOMES_MESES[m.mes].slice(0, 3)}</text>
+                  </g>
+                );
+              })}
+              <polyline
+                fill="none"
+                stroke={CORAL}
+                strokeWidth={2.5}
+                strokeLinejoin="round"
+                points={mesAMes.map((m, i) => `${i * 60 + 30},${190 - (m.das / maiorMesAMes) * 180}`).join(" ")}
+              />
+              {mesAMes.map((m, i) => (
+                <circle key={m.mes} cx={i * 60 + 30} cy={190 - (m.das / maiorMesAMes) * 180} r={3} fill={CORAL} />
+              ))}
+              <line x1={0} y1={190} x2={720} y2={190} stroke="#e5e7eb" strokeWidth={1} />
+            </svg>
+          </div>
+          <div className="fdash-tabela-wrap" style={{ marginTop: 10 }}>
+            <table className="fdash-tabela fdash-tabela-num">
+              <thead>
+                <tr>
+                  <th>Mês</th>
+                  <th>Faturado</th>
+                  <th>Recebido</th>
+                  <th>DAS</th>
+                  <th>Líquido</th>
+                </tr>
+              </thead>
+              <tbody>
+                {mesAMes.map((m) => {
+                  const vazio = !m.faturado && !m.recebido && !m.das;
+                  return (
+                    <tr key={m.mes} className={vazio ? "fdash-vazio" : ""}>
+                      <td>{NOMES_MESES[m.mes]}</td>
+                      <td>{brl(m.faturado)}</td>
+                      <td style={{ color: VERDE }}>{brl(m.recebido)}</td>
+                      <td style={{ color: CORAL }}>{brl(m.das)}</td>
+                      <td>{brl(m.liquido)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+              <tfoot>
+                <tr>
+                  <td>Total {anoSelecionado}</td>
+                  <td>{brl(totaisAno.faturado)}</td>
+                  <td style={{ color: VERDE }}>{brl(totaisAno.recebido)}</td>
+                  <td style={{ color: CORAL }}>{brl(totaisAno.das)}</td>
+                  <td>{brl(totaisAno.liquido)}</td>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div className="fdash-secao">
+        <h2>Ano a ano</h2>
+        <div className="fdash-painel">
+          <div className="fdash-tabela-wrap">
+            <table className="fdash-tabela fdash-tabela-num">
+              <thead>
+                <tr>
+                  <th>Ano</th>
+                  <th>Faturado</th>
+                  <th>Recebido</th>
+                  <th>DAS</th>
+                  <th>Líquido</th>
+                  <th>DAS / faturado</th>
+                </tr>
+              </thead>
+              <tbody>
+                {anoAAno.map((a) => (
+                  <tr key={a.ano} className={`fdash-clicavel ${a.ano === anoSelecionado ? "fdash-selecionado" : ""}`} onClick={() => { setAnoSelecionado(a.ano); setMesSelecionado(0); }}>
+                    <td>{a.ano}</td>
+                    <td>{a.temNotas ? brl(a.faturado) : "—"}</td>
+                    <td style={{ color: VERDE }}>{a.temNotas ? brl(a.recebido) : "—"}</td>
+                    <td style={{ color: CORAL }}>{brl(a.das)}</td>
+                    <td>{a.recebido > 0 ? brl(a.liquido) : "—"}</td>
+                    <td>{a.anoCompleto && a.faturado > 0 ? `${a.pctDas.toFixed(1).replace(".", ",")}%` : "—"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <div className="fdash-mais">Clique num ano para ver o mês a mês. "—" = ano sem notas lançadas no app (só DAS). DAS/faturado só aparece em ano com notas o ano todo.</div>
         </div>
       </div>
 
@@ -433,62 +812,6 @@ export default function Dashboard() {
           </div>
         </div>
       )}
-
-      <div className="fdash-secao">
-        <div className="fdash-secao-head">
-          <h2>Números do {todosOsMeses ? "ano" : "mês"}</h2>
-          <div className="fdash-head-actions">
-            <select className="fdash-select" value={mesSelecionado} onChange={(e) => setMesSelecionado(Number(e.target.value))}>
-              <option value={0}>Todos os meses (ano inteiro)</option>
-              {NOMES_MESES.slice(1).map((nome, i) => <option key={nome} value={i + 1}>{nome}</option>)}
-            </select>
-            <input className="fdash-input" type="number" style={{ width: 90 }} value={anoSelecionado} onChange={(e) => setAnoSelecionado(Number(e.target.value || agora.getFullYear()))} />
-          </div>
-        </div>
-        <div className="fdash-cards">
-          <Cartao titulo={todosOsMeses ? "Gerado no ano" : "Gerado no mês"} valor={brl(numerosDoMes.gerado)} tipo="normal" />
-          <Cartao titulo={todosOsMeses ? "Recebido no ano" : "Recebido no mês"} valor={brl(numerosDoMes.recebido)} tipo="ok" />
-          <Cartao titulo={todosOsMeses ? "Em aberto no ano" : "Em aberto no mês"} valor={brl(numerosDoMes.emAberto)} tipo={numerosDoMes.emAberto > 0 ? "alerta" : "ok"} />
-          <Cartao titulo={todosOsMeses ? "Vencido no ano" : "Vencido no mês"} valor={brl(numerosDoMes.vencido)} tipo={numerosDoMes.vencido > 0 ? "perigo" : "ok"} />
-          {!todosOsMeses && (
-            <Cartao titulo="Acumulado em aberto (meses anteriores)" valor={brl(numerosDoMes.acumuladoAnterior)} tipo={numerosDoMes.acumuladoAnterior > 0 ? "perigo" : "ok"} />
-          )}
-          <Cartao
-            titulo="Sem nota emitida"
-            valor={brl(totalSemNotaEmitida)}
-            detalhe={`${semNotaEmitida.length} lançamento(s) do Financeiro sem nota fiscal correspondente`}
-            tipo={semNotaEmitida.length > 0 ? "alerta" : "ok"}
-          />
-        </div>
-      </div>
-
-      <div className="fdash-secao">
-        <h2>Evolução — últimos 12 meses</h2>
-        <div className="fdash-painel">
-          <div className="fdash-grafico-legenda">
-            <span className="fdash-legenda-item"><span className="fdash-legenda-cor" style={{ background: VERDE }} /> Gerado</span>
-            <span className="fdash-legenda-item"><span className="fdash-legenda-cor" style={{ background: AZUL }} /> Recebido</span>
-          </div>
-          <div className="fdash-grafico-wrap">
-            <svg viewBox={`0 0 ${chartLargura} ${chartAltura + 34}`} width={chartLargura} height={chartAltura + 34} style={{ minWidth: "100%" }}>
-              {evolucao12Meses.map((m, i) => {
-                const x = i * barGroupWidth + 6;
-                const alturaGerado = (m.gerado / maiorValorGrafico) * chartAltura;
-                const alturaRecebido = (m.recebido / maiorValorGrafico) * chartAltura;
-                return (
-                  <g key={`${m.ano}-${m.mes}`}>
-                    <title>{`${m.label}: gerado ${brl(m.gerado)} · recebido ${brl(m.recebido)}`}</title>
-                    <rect x={x} y={chartAltura - alturaGerado} width={barWidth} height={alturaGerado} fill={VERDE} rx={3} />
-                    <rect x={x + barWidth + 4} y={chartAltura - alturaRecebido} width={barWidth} height={alturaRecebido} fill={AZUL} rx={3} />
-                    <text x={x + barWidth} y={chartAltura + 16} fontSize="9" fontWeight={800} fill="#6b7280" textAnchor="middle">{m.label}</text>
-                  </g>
-                );
-              })}
-              <line x1={0} y1={chartAltura} x2={chartLargura} y2={chartAltura} stroke="#e5e7eb" strokeWidth={1} />
-            </svg>
-          </div>
-        </div>
-      </div>
 
       <div className="fdash-secao">
         <div className="fdash-secao-head">

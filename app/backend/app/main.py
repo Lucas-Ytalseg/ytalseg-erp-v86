@@ -1820,10 +1820,36 @@ def listar_financeiro(sessao: dict = Depends(obter_sessao)):
     conn.close()
     return {"status": "ok", "lancamentos": [row_financeiro(r) for r in rows]}
 
+def montar_recebidos_sem_nota():
+    """V19: lançamentos do Financeiro marcados como Recebido que NÃO têm nota fiscal no app
+    (ex.: cliente cobrado só com relatório). Entram no 'Recebido (caixa)' do Dashboard.
+    Ficam de fora os ligados a uma nota (vínculo ou nota composta) e os que batem com uma
+    nota sem vínculo (mesmo cliente e valor) — esses já contam pela própria nota."""
+    conn = conectar_db()
+    notas = conn.execute("SELECT * FROM notas_fiscais WHERE COALESCE(cancelada, 0) = 0").fetchall()
+    financeiro_rows = conn.execute("SELECT * FROM financeiro WHERE status = 'recebido'").fetchall()
+    vinculos_rows = conn.execute("SELECT * FROM vinculos").fetchall()
+    composicao_rows = conn.execute("SELECT * FROM nota_composicao").fetchall()
+    conn.close()
+    ligados_nota = {v["lancamento_id"] for v in vinculos_rows if v["nota_id"] and v["lancamento_id"]}
+    ligados_nota |= {c["lancamento_id"] for c in composicao_rows if c["lancamento_id"]}
+    notas_vinculadas = {v["nota_id"] for v in vinculos_rows if v["nota_id"]}
+    notas_sem_vinculo = [n for n in notas if n["id"] not in notas_vinculadas]
+    itens = []
+    for f in financeiro_rows:
+        if f["id"] in ligados_nota:
+            continue
+        if any(_cliente_bate(f["cliente"], n["cliente"]) and abs((n["valor"] or 0) - (f["valor"] or 0)) < 0.01
+               for n in notas_sem_vinculo):
+            continue
+        itens.append(row_financeiro(f))
+    return itens
+
 @app.get("/dashboard/financeiro-notas")
 def dashboard_financeiro_notas(sessao: dict = Depends(obter_sessao)):
     notas, sem_nota_emitida, vinculos_financeiro = montar_dashboard_financeiro()
-    return {"status": "ok", "notas": notas, "semNotaEmitida": sem_nota_emitida, "vinculosFinanceiro": vinculos_financeiro}
+    return {"status": "ok", "notas": notas, "semNotaEmitida": sem_nota_emitida, "vinculosFinanceiro": vinculos_financeiro,
+            "recebidosSemNota": montar_recebidos_sem_nota()}
 
 @app.get("/vinculos")
 def listar_vinculos(cliente: Optional[str] = None, mes: Optional[int] = None, ano: Optional[int] = None, sessao: dict = Depends(obter_sessao)):
