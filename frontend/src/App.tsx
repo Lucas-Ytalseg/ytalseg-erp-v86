@@ -19,8 +19,9 @@ const NotaFiscal = React.lazy(() => import("./modules/NotaFiscal"));
 import Configuracoes from "./modules/Configuracoes";
 import ConfiguracoesSistema from "./modules/ConfiguracoesSistema";
 const Cobranca = React.lazy(() => import("./modules/Cobranca"));
+const DasGuias = React.lazy(() => import("./modules/DasGuias"));
 
-type MenuKey = "dashboard" | "banco-local" | "auditoria" | "usuarios" | "backup" | "config-sistema" | "relatorios" | "clientes" | "financeiro" | "equipe" | "notafiscal" | "configuracoes" | "historico-pdfs" | "cobranca";
+type MenuKey = "dashboard" | "banco-local" | "auditoria" | "usuarios" | "backup" | "config-sistema" | "relatorios" | "clientes" | "financeiro" | "equipe" | "notafiscal" | "configuracoes" | "historico-pdfs" | "cobranca" | "das";
 
 const VERDE = "#00B050";
 
@@ -40,6 +41,7 @@ const TODOS_OS_MODULOS: MenuKey[] = [
   "historico-pdfs",
   "backup",
   "cobranca",
+  "das",
 ];
 
 // Admin vê e edita tudo (inclusive gestão de usuários). Visualização vê os
@@ -132,6 +134,7 @@ export default function App() {
     { id: "equipe", label: "Equipe", icon: "👷" },
     { id: "notafiscal", label: "Nota Fiscal", icon: "🧾" },
     { id: "cobranca", label: "Cobrança", icon: "💸" },
+    { id: "das", label: "DAS", icon: "🏛️" },
     { id: "configuracoes", label: "Configurações", icon: "⚙️" },
     { id: "historico-pdfs", label: "Histórico PDFs", icon: "📁" },
   ];
@@ -154,7 +157,7 @@ export default function App() {
     {
       titulo: "Gestão",
       icone: "👥",
-      ids: ["clientes", "financeiro", "equipe", "notafiscal", "cobranca", "usuarios"],
+      ids: ["clientes", "financeiro", "equipe", "notafiscal", "cobranca", "das", "usuarios"],
     },
     {
       titulo: "Dados e Segurança",
@@ -704,6 +707,7 @@ export default function App() {
             {menu === "equipe" && "Equipe"}
             {menu === "notafiscal" && "Nota Fiscal"}
             {menu === "cobranca" && "Cobrança"}
+            {menu === "das" && "Guias DAS"}
             {menu === "configuracoes" && "Configurações"}
             {menu === "historico-pdfs" && "Histórico de PDFs"}
           </h2>
@@ -735,6 +739,7 @@ export default function App() {
           {menu === "equipe" && <Equipe />}
           {menu === "notafiscal" && <NotaFiscal onAbrirRelatorio={() => setMenu("relatorios")} />}
           {menu === "cobranca" && <Cobranca />}
+          {menu === "das" && <DasGuias />}
           {menu === "configuracoes" && <Configuracoes />}
           {menu === "historico-pdfs" && <HistoricoPDFs onAbrirRelatorio={() => setMenu("relatorios")} />}
           </React.Suspense>

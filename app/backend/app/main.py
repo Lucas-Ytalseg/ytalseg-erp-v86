@@ -2868,6 +2868,297 @@ def sistema_info(sessao: dict = Depends(exigir_admin)):
         "empresas_path": str(EMPRESAS_PATH),
     }
 
+# ===== V18: GUIAS DAS (Simples Nacional) =====
+# Aba "DAS" em Gestão: guarda as guias do Simples Nacional que a contabilidade manda por
+# e-mail, com competência, vencimento, valor, PDF e status (em aberto / pago), pra somar
+# quanto foi pago por mês e por ano. Tabela nova e só aditiva — não mexe em nada existente.
+UPLOAD_DAS_DIR = UPLOAD_DIR / "das"
+UPLOAD_DAS_DIR.mkdir(parents=True, exist_ok=True)
+
+_MESES_DAS = {
+    "janeiro": 1, "fevereiro": 2, "marco": 3, "abril": 4, "maio": 5, "junho": 6,
+    "julho": 7, "agosto": 8, "setembro": 9, "outubro": 10, "novembro": 11, "dezembro": 12,
+}
+
+def _init_das_db():
+    conn = conectar_db()
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS das_guias (
+            id TEXT PRIMARY KEY,
+            competencia_mes INTEGER,
+            competencia_ano INTEGER,
+            vencimento TEXT DEFAULT '',
+            numero_documento TEXT DEFAULT '',
+            valor REAL DEFAULT 0,
+            status TEXT DEFAULT 'em_aberto',
+            data_pagamento TEXT DEFAULT '',
+            valor_pago REAL,
+            observacao TEXT DEFAULT '',
+            arquivo_nome TEXT DEFAULT '',
+            arquivo_nome_original TEXT DEFAULT '',
+            arquivo_sha256 TEXT DEFAULT '',
+            criado_em TEXT NOT NULL
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+_init_das_db()
+
+def extrair_das(caminho: Path) -> dict:
+    """Lê um PDF de DAS do Simples Nacional (texto nativo ou OCR) e devolve competência,
+    vencimento, número do documento e valor total. Campos não encontrados ficam vazios."""
+    texto = extrair_texto_pdf(caminho) or ""
+    plano = _sem_acento(texto)
+    dados = {"competenciaMes": None, "competenciaAno": None, "vencimento": "", "numeroDocumento": "",
+             "valor": 0.0, "ehDas": False}
+    if not re.search(r"Documento\s+de\s+Arrecada", plano, re.I) or not re.search(r"Simples\s+Nacional", plano, re.I):
+        return dados
+    dados["ehDas"] = True
+    pos = re.search(r"Periodo\s+de\s+Apura", plano, re.I)
+    trecho = plano[pos.start():pos.start() + 400] if pos else plano
+    m = re.search(r"(janeiro|fevereiro|marco|abril|maio|junho|julho|agosto|setembro|outubro|novembro|dezembro)\s*/\s*(\d{4})", trecho, re.I)
+    if m:
+        dados["competenciaMes"] = _MESES_DAS[m.group(1).lower()]
+        dados["competenciaAno"] = int(m.group(2))
+    else:
+        m = re.search(r"\b(0[1-9]|1[0-2])\s*/\s*(20\d{2})\b", trecho)
+        if m:
+            dados["competenciaMes"], dados["competenciaAno"] = int(m.group(1)), int(m.group(2))
+    datas = re.findall(r"\b(\d{2}/\d{2}/\d{4})\b", trecho)
+    if datas:
+        dados["vencimento"] = _data_br_para_iso(datas[0])
+    m = re.search(r"\b(\d{2}\.\d{2}\.\d{5}\.\d{7}-\d)\b", plano)
+    if m:
+        dados["numeroDocumento"] = m.group(1)
+    # ordem de confiança: valor logo abaixo de "Valor Total do Documento"; o "Valor:" do bloco
+    # PIX; o "08 VALOR TOTAL" do layout antigo (até 2018); a linha "Totais" da composição.
+    m = re.search(r"Valor\s+Total\s+do\s+Documento\s*[\s:]*([\d.]+,\d{2})", plano, re.I)
+    if not m:
+        m = re.search(r"\bValor:\s*([\d.]+,\d{2})", plano)
+    if not m:
+        m = re.search(r"VALOR\s+TOTAL\s+([\d.]+,\d{2})", plano)
+    if not m:
+        m = re.search(r"\bTotais\s+([\d.]+,\d{2})", plano)
+    if m:
+        dados["valor"] = _valor_brl_para_float(m.group(1))
+    if not dados["vencimento"]:
+        m = re.search(r"Pagar\s+(?:este\s+documento\s+)?ate:?\s*(\d{2}/\d{2}/\d{4})", plano, re.I)
+        if m:
+            dados["vencimento"] = _data_br_para_iso(m.group(1))
+    return dados
+
+def _das_faltando(d: dict) -> list:
+    faltando = []
+    if not d.get("competenciaMes") or not d.get("competenciaAno"):
+        faltando.append("competência")
+    if not d.get("vencimento"):
+        faltando.append("vencimento")
+    if not d.get("valor"):
+        faltando.append("valor")
+    return faltando
+
+def row_das(row) -> dict:
+    return {
+        "id": row["id"],
+        "competenciaMes": row["competencia_mes"],
+        "competenciaAno": row["competencia_ano"],
+        "vencimento": row["vencimento"] or "",
+        "numeroDocumento": row["numero_documento"] or "",
+        "valor": float(row["valor"] or 0),
+        "status": row["status"] or "em_aberto",
+        "dataPagamento": row["data_pagamento"] or "",
+        "valorPago": row["valor_pago"],
+        "observacao": row["observacao"] or "",
+        "temArquivo": bool(row["arquivo_nome"]),
+        "arquivoNomeOriginal": row["arquivo_nome_original"] or "",
+        "criadoEm": row["criado_em"],
+    }
+
+def _das_duplicada(conn, sha256: str, numero: str):
+    if sha256:
+        r = conn.execute("SELECT * FROM das_guias WHERE arquivo_sha256 = ?", (sha256,)).fetchone()
+        if r:
+            return r
+    if numero:
+        r = conn.execute("SELECT * FROM das_guias WHERE numero_documento = ?", (numero,)).fetchone()
+        if r:
+            return r
+    return None
+
+@app.post("/das/upload")
+async def upload_das(files: List[UploadFile] = File(...), sessao: dict = Depends(exigir_admin)):
+    """Sobe um ou vários PDFs de DAS. Grava só quando competência, vencimento e valor foram
+    lidos; senão devolve o arquivo em 'manuais' pra completar à mão (nada é gravado antes)."""
+    criados, erros, manuais = [], [], []
+    conn = conectar_db()
+    for arquivo in files:
+        nome_original = arquivo.filename or "das.pdf"
+        conteudo = await arquivo.read()
+        erro = _validar_pdf_upload(conteudo, nome_original)
+        if erro:
+            erros.append({"arquivo": nome_original, "erro": erro})
+            continue
+        sha256 = hashlib.sha256(conteudo).hexdigest()
+        nome_fisico = f"{uuid.uuid4()}.pdf"
+        caminho = UPLOAD_DAS_DIR / nome_fisico
+        caminho.write_bytes(conteudo)
+        dados = extrair_das(caminho)
+        dup = _das_duplicada(conn, sha256, dados.get("numeroDocumento") or "")
+        if dup:
+            caminho.unlink(missing_ok=True)
+            erros.append({"arquivo": nome_original, "duplicada": True,
+                          "erro": f"Este DAS já está cadastrado (competência {dup['competencia_mes']:02d}/{dup['competencia_ano']}). Nada foi gravado."})
+            continue
+        faltando = _das_faltando(dados)
+        if not dados.get("ehDas") or faltando:
+            manuais.append({"token": nome_fisico, "arquivoNomeOriginal": nome_original,
+                            "faltando": faltando or ["competência", "vencimento", "valor"],
+                            "mensagem": ("Não parece um DAS do Simples Nacional." if not dados.get("ehDas")
+                                         else f"Não consegui ler: {', '.join(faltando)}. Preencha à mão."),
+                            "dados": dados, "sha256": sha256})
+            continue
+        criados.append(_gravar_das(conn, dados, nome_fisico, nome_original, sha256))
+    conn.close()
+    return {"status": "ok", "itens": criados, "erros": erros, "manuais": manuais}
+
+def _gravar_das(conn, dados: dict, nome_fisico: str, nome_original: str, sha256: str,
+                status: str = "em_aberto", data_pagamento: str = "", observacao: str = "") -> dict:
+    item_id = gerar_id()
+    conn.execute(
+        """INSERT INTO das_guias (id, competencia_mes, competencia_ano, vencimento, numero_documento, valor,
+           status, data_pagamento, observacao, arquivo_nome, arquivo_nome_original, arquivo_sha256, criado_em)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (item_id, dados.get("competenciaMes"), dados.get("competenciaAno"), dados.get("vencimento") or "",
+         dados.get("numeroDocumento") or "", float(dados.get("valor") or 0), status, data_pagamento,
+         observacao, nome_fisico, nome_original, sha256, _agora_utc().isoformat()),
+    )
+    conn.commit()
+    return row_das(conn.execute("SELECT * FROM das_guias WHERE id = ?", (item_id,)).fetchone())
+
+class DasManualPayload(BaseModel):
+    token: str
+    competenciaMes: int
+    competenciaAno: int
+    vencimento: str
+    valor: float
+    numeroDocumento: str = ""
+
+_TOKEN_DAS_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.pdf$")
+
+@app.post("/das/manual")
+def concluir_das_manual(payload: DasManualPayload, sessao: dict = Depends(exigir_admin)):
+    if not _TOKEN_DAS_RE.match(payload.token or ""):
+        raise HTTPException(status_code=400, detail="Identificador de arquivo inválido.")
+    caminho = UPLOAD_DAS_DIR / payload.token
+    if not caminho.exists():
+        raise HTTPException(status_code=404, detail="Esse PDF não está mais aguardando — envie de novo.")
+    dados = payload.model_dump()
+    if _das_faltando(dados):
+        raise HTTPException(status_code=400, detail=f"Preencha antes de salvar: {', '.join(_das_faltando(dados))}.")
+    conn = conectar_db()
+    ocupado = conn.execute("SELECT 1 FROM das_guias WHERE arquivo_nome = ?", (payload.token,)).fetchone()
+    if ocupado:
+        conn.close()
+        raise HTTPException(status_code=409, detail="Este arquivo já foi gravado.")
+    sha256 = hashlib.sha256(caminho.read_bytes()).hexdigest()
+    dup = _das_duplicada(conn, sha256, payload.numeroDocumento.strip())
+    if dup:
+        conn.close()
+        raise HTTPException(status_code=409, detail="Este DAS já está cadastrado.")
+    item = _gravar_das(conn, dados, payload.token, payload.token, sha256)
+    conn.close()
+    return {"status": "ok", "item": item}
+
+@app.delete("/das/manual/{token}")
+def descartar_das_manual(token: str, sessao: dict = Depends(exigir_admin)):
+    if not _TOKEN_DAS_RE.match(token or ""):
+        raise HTTPException(status_code=400, detail="Identificador de arquivo inválido.")
+    conn = conectar_db()
+    usado = conn.execute("SELECT 1 FROM das_guias WHERE arquivo_nome = ?", (token,)).fetchone()
+    conn.close()
+    if not usado:
+        (UPLOAD_DAS_DIR / token).unlink(missing_ok=True)
+    return {"status": "ok"}
+
+@app.get("/das")
+def listar_das(ano: Optional[int] = None, sessao: dict = Depends(obter_sessao)):
+    conn = conectar_db()
+    rows = conn.execute(
+        "SELECT * FROM das_guias ORDER BY competencia_ano DESC, competencia_mes DESC, vencimento DESC"
+    ).fetchall()
+    conn.close()
+    itens = [row_das(r) for r in rows]
+    if ano:
+        itens = [i for i in itens if i["competenciaAno"] == ano]
+    return {"status": "ok", "guias": itens}
+
+class DasAtualizarPayload(BaseModel):
+    status: Optional[str] = None
+    dataPagamento: Optional[str] = None
+    valorPago: Optional[float] = None
+    observacao: Optional[str] = None
+    competenciaMes: Optional[int] = None
+    competenciaAno: Optional[int] = None
+    vencimento: Optional[str] = None
+    valor: Optional[float] = None
+
+@app.patch("/das/{item_id}")
+def atualizar_das(item_id: str, payload: DasAtualizarPayload, sessao: dict = Depends(exigir_admin)):
+    conn = conectar_db()
+    row = conn.execute("SELECT * FROM das_guias WHERE id = ?", (item_id,)).fetchone()
+    if not row:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Guia não encontrada.")
+    campos = {}
+    if payload.status is not None:
+        if payload.status not in ("em_aberto", "pago"):
+            conn.close()
+            raise HTTPException(status_code=400, detail="Status inválido.")
+        campos["status"] = payload.status
+    mapa = {"dataPagamento": "data_pagamento", "valorPago": "valor_pago", "observacao": "observacao",
+            "competenciaMes": "competencia_mes", "competenciaAno": "competencia_ano",
+            "vencimento": "vencimento", "valor": "valor"}
+    for chave, coluna in mapa.items():
+        valor = getattr(payload, chave)
+        if valor is not None:
+            campos[coluna] = valor
+    if campos:
+        sets = ", ".join(f"{c} = ?" for c in campos)
+        conn.execute(f"UPDATE das_guias SET {sets} WHERE id = ?", (*campos.values(), item_id))
+        conn.commit()
+    item = row_das(conn.execute("SELECT * FROM das_guias WHERE id = ?", (item_id,)).fetchone())
+    conn.close()
+    return {"status": "ok", "item": item}
+
+@app.get("/das/{item_id}/arquivo")
+def arquivo_das(item_id: str, baixar: bool = False, sessao: dict = Depends(obter_sessao)):
+    conn = conectar_db()
+    row = conn.execute("SELECT * FROM das_guias WHERE id = ?", (item_id,)).fetchone()
+    conn.close()
+    if not row or not row["arquivo_nome"]:
+        raise HTTPException(status_code=404, detail="Arquivo não encontrado")
+    caminho = UPLOAD_DAS_DIR / row["arquivo_nome"]
+    if not caminho.exists():
+        raise HTTPException(status_code=404, detail="Arquivo não encontrado no disco")
+    mes, ano = row["competencia_mes"] or 0, row["competencia_ano"] or 0
+    nome = f"DAS {mes:02d}-{ano}.pdf"
+    if baixar:
+        return FileResponse(caminho, media_type="application/pdf", filename=nome)
+    return FileResponse(caminho, media_type="application/pdf",
+                        headers={"Content-Disposition": f'inline; filename="{nome}"'})
+
+@app.delete("/das/{item_id}")
+def excluir_das(item_id: str, sessao: dict = Depends(exigir_admin)):
+    conn = conectar_db()
+    row = conn.execute("SELECT * FROM das_guias WHERE id = ?", (item_id,)).fetchone()
+    if row and row["arquivo_nome"]:
+        (UPLOAD_DAS_DIR / row["arquivo_nome"]).unlink(missing_ok=True)
+    conn.execute("DELETE FROM das_guias WHERE id = ?", (item_id,))
+    conn.commit()
+    conn.close()
+    return {"status": "ok", "id": item_id}
+
 # ===== SERVE STATIC FILES (AT THE END!) =====
 static_dir = Path(__file__).parent / "static"
 if static_dir.exists():
