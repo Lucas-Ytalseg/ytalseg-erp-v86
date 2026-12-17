@@ -284,6 +284,9 @@ export default function DasGuias() {
         .das-table th { text-align: left; background: #f9fafb; padding: 10px 12px; border-bottom: 1px solid #e5e7eb; font-weight: 1000; color: #374151; white-space: nowrap; }
         .das-table td { padding: 10px 12px; border-bottom: 1px solid #f3f4f6; font-weight: 800; color: #111827; vertical-align: middle; }
         .das-table td.num, .das-table th.num { text-align: right; white-space: nowrap; }
+        .das-table td .das-actions { flex-wrap: nowrap; gap: 5px; }
+        .das-table td .das-btn { padding: 6px 9px; font-size: 12px; white-space: nowrap; }
+        .das-doc { font-size: 12px; color: #6b7280; white-space: nowrap; }
         .das-pill { display: inline-block; padding: 4px 9px; border-radius: 999px; font-size: 12px; font-weight: 1000; }
         .das-pill.pago { background: #dcfce7; color: #166534; }
         .das-pill.aberto { background: #e0f2fe; color: #075985; }
@@ -391,7 +394,7 @@ export default function DasGuias() {
                       curta(g.dataPagamento)
                     )}
                   </td>
-                  <td style={{ fontSize: 12, color: "#6b7280" }}>{g.numeroDocumento || "-"}</td>
+                  <td className="das-doc">{g.numeroDocumento || "-"}</td>
                   <td>
                     <span className="das-actions">
                       {g.temArquivo && <button className="das-btn" onClick={() => verPdf(g)}>Ver PDF</button>}
@@ -405,7 +408,7 @@ export default function DasGuias() {
                           <button className="das-btn" onClick={() => atualizar(g.id, { status: "em_aberto", dataPagamento: "" })}>Desfazer</button>
                         </>
                       )}
-                      {admin && <button className="das-btn das-btn-red" onClick={() => excluir(g)}>Excluir</button>}
+                      {admin && <button className="das-btn das-btn-red" title="Excluir guia" onClick={() => excluir(g)}>🗑</button>}
                     </span>
                   </td>
                 </tr>
